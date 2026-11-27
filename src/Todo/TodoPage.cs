@@ -10,6 +10,7 @@ public sealed class TodoPage : WorkspacePage
     private readonly DateTimePicker _dtDate;
     private readonly TextBox _txtNew;
     private readonly TodoTagSelector _tag;
+    private readonly TodoPrioritySelector _priority;
     private readonly RadioButton _byDate;
     private readonly RadioButton _all;
     private readonly TodoBrowser _browser;
@@ -150,9 +151,10 @@ public sealed class TodoPage : WorkspacePage
         scope.Margin = new Padding(0, 0, 0, 12);
         _all.Margin = _byDate.Margin = new Padding(0, 6, 12, 6);
         scope.Controls.AddRange(new Control[] { _all, _byDate, _dtDate, today });
-        var capture = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 3, Padding = new Padding(12), Margin = new Padding(0, 0, 0, 14), BackColor = UiLayout.PageBack };
+        var capture = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 4, Padding = new Padding(12), Margin = new Padding(0, 0, 0, 14), BackColor = UiLayout.PageBack };
         capture.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        capture.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 130));
+        capture.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 110));
+        capture.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         capture.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         _txtNew.Anchor = AnchorStyles.Left | AnchorStyles.Right;
         _txtNew.Margin = new Padding(0, 0, 10, 0);
@@ -161,7 +163,16 @@ public sealed class TodoPage : WorkspacePage
         _tag.Dock = DockStyle.None;
         capture.Controls.Add(_txtNew, 0, 0);
         capture.Controls.Add(_tag, 1, 0);
-        capture.Controls.Add(add, 2, 0);
+        _priority = new TodoPrioritySelector { Margin = new Padding(0, 0, 8, 0) };
+        capture.Controls.Add(_priority, 2, 0);
+        capture.Controls.Add(add, 3, 0);
+        var shortcutHint = new Label
+        {
+            Text = "Alt + 1–5 选优先级，Enter 添加", AutoSize = true,
+            ForeColor = UiLayout.Muted, Margin = new Padding(0, 4, 0, 0),
+        };
+        capture.Controls.Add(shortcutHint, 0, 1);
+        capture.SetColumnSpan(shortcutHint, 4);
         root.Controls.Add(scope, 0, 0);
         root.Controls.Add(capture, 0, 1);
         root.Controls.Add(_browser, 0, 2);
@@ -173,6 +184,22 @@ public sealed class TodoPage : WorkspacePage
     }
 
     public void Reload() => _browser.Reload();
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        if ((_txtNew.Focused || _tag.ContainsFocus || _priority.ContainsFocus)
+            && TodoPrioritySelector.TryGetShortcut(keyData, out var priority))
+        {
+            _priority.Priority = priority;
+            return true;
+        }
+        if (_priority.ContainsFocus && keyData == Keys.Enter)
+        {
+            AddTodo();
+            return true;
+        }
+        return base.ProcessCmdKey(ref msg, keyData);
+    }
 
     private void ChangeScope()
     {
@@ -193,9 +220,14 @@ public sealed class TodoPage : WorkspacePage
         }
         try
         {
-            _db.InsertTodo(new TodoEntry { TodoDate = SelectedDate.ToString("yyyy-MM-dd"), Content = content, Tag = _tag.Text });
+            _db.InsertTodo(new TodoEntry
+            {
+                TodoDate = SelectedDate.ToString("yyyy-MM-dd"), Content = content,
+                Tag = _tag.Text, Priority = _priority.Priority,
+            });
             _txtNew.Clear();
             _tag.Text = "";
+            _priority.Priority = TodoEntry.DefaultPriority;
             _txtNew.Focus();
             return true;
         }

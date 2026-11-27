@@ -84,6 +84,7 @@ public sealed class AppContext : ApplicationContext
         try { Overlay.Show(cycleStart); }
         catch (Exception ex)
         {
+            DiagnosticLog.Write("reminder.open_failed", ex);
             // 显示失败时回退引擎状态，避免永久停在“弹窗显示中”。
             Engine.NotifyOverlayClosed("postpone");
             Notify("提醒界面未能打开，已推迟后重试：" + ex.Message);

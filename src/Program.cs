@@ -21,11 +21,20 @@ internal static class Program
             if (!created) return;
         }
 
+        DiagnosticLog.Start();
+        System.AppDomain.CurrentDomain.UnhandledException += (_, args) =>
+            DiagnosticLog.Write($"app.unhandled terminating={args.IsTerminating}", args.ExceptionObject as Exception);
+
         // M0 引导在消息循环启动之前完成：用户点叉取消向导 = 直接干净退出，
         // 不会留下无窗口空转的僵尸进程
         var dataDir = AppContext.ResolveDataDir();
-        if (dataDir == null) return;
+        if (dataDir == null)
+        {
+            DiagnosticLog.Write("app.setup_cancelled");
+            return;
+        }
 
         Application.Run(new AppContext(dataDir));
+        DiagnosticLog.Write("app.exit");
     }
 }

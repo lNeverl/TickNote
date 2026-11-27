@@ -533,6 +533,13 @@ public sealed class OverlayForm : Form
         UpdateTagRowHeight(Math.Max(1, _card.ClientSize.Width - _card.Padding.Horizontal));
     }
 
+    internal void ShowActionSaveError(string message)
+    {
+        _lblHint.Text = message;
+        _lblHint.ForeColor = Color.FromArgb(148, 43, 37);
+        RelayoutCard();
+    }
+
     private void UpdateTagRowHeight(int contentWidth)
     {
         var tagWidth = Math.Max(1, contentWidth - _btnSave.GetPreferredSize(Size.Empty).Width - S(12));

@@ -49,7 +49,8 @@ public sealed class Database : IDisposable
 
     private const string LogColumns = "id, log_date, start_time, end_time, tag, content, source, continue_from, work_item_id";
     private const string NormalizedContent = "trim(COALESCE(content, ''), char(9) || char(10) || char(13) || ' ')";
-    private const string TodoColumns = "id, todo_date, content, is_completed, created_at, completed_at, tag";
+    private const string TodoColumns = "id, todo_date, content, is_completed, created_at, completed_at, tag, priority";
+    private const int ReminderWriteTimeoutSeconds = 2;
 
     public Database(string dataDir)
     {
@@ -101,6 +102,7 @@ public sealed class Database : IDisposable
                 todo_date     TEXT NOT NULL,
                 content       TEXT NOT NULL,
                 tag           TEXT,
+                priority      INTEGER NOT NULL DEFAULT 3 CHECK(priority BETWEEN 1 AND 5),
                 is_completed  INTEGER NOT NULL DEFAULT 0,
                 created_at    TEXT NOT NULL,
                 completed_at  TEXT
@@ -111,21 +113,32 @@ public sealed class Database : IDisposable
             CREATE INDEX IF NOT EXISTS idx_todo_item_date ON todo_item(todo_date, is_completed, id);
             """;
         cmd.ExecuteNonQuery();
-        MigrateTodoTags();
+        MigrateTodoColumns();
         MigrateWorkItems();
     }
 
-    private void MigrateTodoTags()
+    private void MigrateTodoColumns()
     {
+        using var transaction = _conn.BeginTransaction();
         using var cmd = _conn.CreateCommand();
+        cmd.Transaction = transaction;
         cmd.CommandText = "PRAGMA table_info(todo_item);";
+        var columns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         using (var reader = cmd.ExecuteReader())
         {
-            while (reader.Read())
-                if (reader.GetString(1) == "tag") return;
+            while (reader.Read()) columns.Add(reader.GetString(1));
         }
-        cmd.CommandText = "ALTER TABLE todo_item ADD COLUMN tag TEXT;";
-        cmd.ExecuteNonQuery();
+        if (!columns.Contains("tag"))
+        {
+            cmd.CommandText = "ALTER TABLE todo_item ADD COLUMN tag TEXT;";
+            cmd.ExecuteNonQuery();
+        }
+        if (!columns.Contains("priority"))
+        {
+            cmd.CommandText = "ALTER TABLE todo_item ADD COLUMN priority INTEGER NOT NULL DEFAULT 3 CHECK(priority BETWEEN 1 AND 5);";
+            cmd.ExecuteNonQuery();
+        }
+        transaction.Commit();
     }
 
     private void MigrateWorkItems()
@@ -194,6 +207,14 @@ public sealed class Database : IDisposable
     public long InsertWorkLog(WorkLogEntry e)
     {
         using var transaction = _conn.BeginTransaction();
+        InsertWorkLog(e, transaction);
+        transaction.Commit();
+        NotifyWorkLogsChanged();
+        return e.Id;
+    }
+
+    private void InsertWorkLog(WorkLogEntry e, SqliteTransaction transaction)
+    {
         using var cmd = _conn.CreateCommand();
         cmd.Transaction = transaction;
         // 续记时若改成了另一件事，按新内容建立关联；完全相同的内容自动归为同一事项。
@@ -215,10 +236,9 @@ public sealed class Database : IDisposable
         cmd.Parameters.AddWithValue("$cf", (object?)e.ContinueFrom ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$item", e.WorkItemId);
         e.Id = (long)(cmd.ExecuteScalar() ?? 0L);
-        transaction.Commit();
-        WorkLogsChanged?.Invoke();
-        return e.Id;
     }
+
+    internal void NotifyWorkLogsChanged() => WorkLogsChanged?.Invoke();
 
     public void UpdateWorkLog(WorkLogEntry e, bool syncRelated = false)
     {
@@ -371,6 +391,7 @@ public sealed class Database : IDisposable
     public long InsertTodo(TodoEntry e)
     {
         var content = NormalizeTodoContent(e.Content);
+        ValidateTodoPriority(e.Priority);
         if (!DateTime.TryParseExact(e.TodoDate, "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture,
                 System.Globalization.DateTimeStyles.None, out _))
             throw new ArgumentException("待办日期无效。", nameof(e));
@@ -381,24 +402,38 @@ public sealed class Database : IDisposable
         e.CompletedAt = null;
         using var cmd = _conn.CreateCommand();
         cmd.CommandText = """
-            INSERT INTO todo_item (todo_date, content, tag, is_completed, created_at, completed_at)
-            VALUES ($d, $c, $tag, 0, $ca, NULL); SELECT last_insert_rowid();
+            INSERT INTO todo_item (todo_date, content, tag, priority, is_completed, created_at, completed_at)
+            VALUES ($d, $c, $tag, $priority, 0, $ca, NULL); SELECT last_insert_rowid();
             """;
         cmd.Parameters.AddWithValue("$d", e.TodoDate);
         cmd.Parameters.AddWithValue("$c", e.Content);
         cmd.Parameters.AddWithValue("$tag", (object?)e.Tag ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$priority", e.Priority);
         cmd.Parameters.AddWithValue("$ca", e.CreatedAt);
         e.Id = (long)(cmd.ExecuteScalar() ?? 0L);
         TodosChanged?.Invoke();
         return e.Id;
     }
 
-    public void UpdateTodo(long id, string content, string? tag)
+    public void UpdateTodo(long id, string content, string? tag, int? priority = null)
     {
+        if (priority is int level) ValidateTodoPriority(level);
         using var cmd = _conn.CreateCommand();
-        cmd.CommandText = "UPDATE todo_item SET content=$c, tag=$tag WHERE id=$id;";
+        cmd.CommandText = "UPDATE todo_item SET content=$c, tag=$tag, priority=COALESCE($priority, priority) WHERE id=$id;";
         cmd.Parameters.AddWithValue("$c", NormalizeTodoContent(content));
         cmd.Parameters.AddWithValue("$tag", (object?)NormalizeTodoTag(tag) ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$priority", (object?)priority ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$id", id);
+        if (cmd.ExecuteNonQuery() == 0) throw new InvalidOperationException("这条待办已被删除，请刷新后重试。");
+        TodosChanged?.Invoke();
+    }
+
+    public void SetTodoPriority(long id, int priority)
+    {
+        ValidateTodoPriority(priority);
+        using var cmd = _conn.CreateCommand();
+        cmd.CommandText = "UPDATE todo_item SET priority=$priority WHERE id=$id;";
+        cmd.Parameters.AddWithValue("$priority", priority);
         cmd.Parameters.AddWithValue("$id", id);
         if (cmd.ExecuteNonQuery() == 0) throw new InvalidOperationException("这条待办已被删除，请刷新后重试。");
         TodosChanged?.Invoke();
@@ -432,26 +467,33 @@ public sealed class Database : IDisposable
         return ReadTodos(cmd).FirstOrDefault();
     }
 
-    /// <summary>查询某一天的待办，未完成在前，同组内按创建顺序排列。</summary>
+    /// <summary>查询某一天的待办，未完成按优先级从高到低，已完成置后。</summary>
     public List<TodoEntry> GetTodos(string date)
     {
         using var cmd = _conn.CreateCommand();
-        cmd.CommandText = $"SELECT {TodoColumns} FROM todo_item WHERE todo_date=$d ORDER BY is_completed, id;";
+        cmd.CommandText = $"""
+            SELECT {TodoColumns} FROM todo_item WHERE todo_date=$d
+            ORDER BY is_completed, CASE WHEN is_completed=0 THEN priority END DESC,
+                     CASE WHEN is_completed=0 THEN id END, completed_at DESC, id DESC;
+            """;
         cmd.Parameters.AddWithValue("$d", date);
         return ReadTodos(cmd);
     }
 
-    /// <summary>查询全部待办：未完成按所属日期升序，已完成置后并按最近完成优先。</summary>
-    public List<TodoEntry> GetAllTodos()
+    /// <summary>查询全部待办，默认日期优先，也可跨日期按优先级排列。</summary>
+    public List<TodoEntry> GetAllTodos(bool priorityFirst = false)
     {
         using var cmd = _conn.CreateCommand();
         cmd.CommandText = $"""
             SELECT {TodoColumns} FROM todo_item
             ORDER BY is_completed,
+                     CASE WHEN is_completed=0 AND $priorityFirst THEN priority END DESC,
                      CASE WHEN is_completed=0 THEN todo_date END,
+                     CASE WHEN is_completed=0 THEN priority END DESC,
                      CASE WHEN is_completed=0 THEN id END,
                      completed_at DESC, id DESC;
             """;
+        cmd.Parameters.AddWithValue("$priorityFirst", priorityFirst);
         return ReadTodos(cmd);
     }
 
@@ -470,6 +512,7 @@ public sealed class Database : IDisposable
                 CreatedAt = r.GetString(4),
                 CompletedAt = r.IsDBNull(5) ? null : r.GetString(5),
                 Tag = r.IsDBNull(6) ? null : r.GetString(6),
+                Priority = r.GetInt32(7),
             });
         }
         return list;
@@ -484,11 +527,34 @@ public sealed class Database : IDisposable
 
     private static string? NormalizeTodoTag(string? tag) => string.IsNullOrWhiteSpace(tag) ? null : tag.Trim();
 
+    private static void ValidateTodoPriority(int priority)
+    {
+        if (priority is < TodoEntry.MinPriority or > TodoEntry.MaxPriority)
+            throw new ArgumentOutOfRangeException(nameof(priority), "待办优先级须为 1 到 5。");
+    }
+
     // ---------------- reminder_event ----------------
 
-    public void InsertReminderEvent(string action, int breakMin)
+    internal void SaveReminderAction(string action, int breakMin, WorkLogEntry? draft)
+    {
+        var defaultTimeout = _conn.DefaultTimeout;
+        _conn.DefaultTimeout = ReminderWriteTimeoutSeconds;
+        try
+        {
+            using var transaction = _conn.BeginTransaction();
+            if (draft != null) InsertWorkLog(draft, transaction);
+            InsertReminderEvent(action, breakMin, transaction);
+            transaction.Commit();
+        }
+        finally { _conn.DefaultTimeout = defaultTimeout; }
+    }
+
+    public void InsertReminderEvent(string action, int breakMin) => InsertReminderEvent(action, breakMin, null);
+
+    private void InsertReminderEvent(string action, int breakMin, SqliteTransaction? transaction)
     {
         using var cmd = _conn.CreateCommand();
+        cmd.Transaction = transaction;
         cmd.CommandText = "INSERT INTO reminder_event (event_time, action, break_min) VALUES ($t, $a, $b);";
         cmd.Parameters.AddWithValue("$t", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
         cmd.Parameters.AddWithValue("$a", action);

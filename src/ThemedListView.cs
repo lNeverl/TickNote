@@ -17,11 +17,13 @@ internal class ThemedListView : ListView
         DrawSubItem += (_, e) => e.DrawDefault = true;
         DrawColumnHeader += (_, e) =>
         {
+            if (e.Bounds.Width <= 0) return;
             using var brush = new SolidBrush(UiLayout.Sidebar);
             e.Graphics.FillRectangle(brush, e.Bounds);
             using var pen = new Pen(UiLayout.Border);
             e.Graphics.DrawLine(pen, e.Bounds.Left, e.Bounds.Bottom - 1, e.Bounds.Right, e.Bounds.Bottom - 1);
             var bounds = Rectangle.Inflate(e.Bounds, -UiLayout.Scale(this, 8), 0);
+            if (bounds.Width <= 0) return;
             TextRenderer.DrawText(e.Graphics, e.Header?.Text, Font, bounds, UiLayout.Muted,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
         };

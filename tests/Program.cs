@@ -405,6 +405,21 @@ static void CheckTodos(string dir)
     db.DeleteTodo(other.Id);
     Check(db.GetTodos("2026-11-01").Count == 0 && db.GetTodo(other.Id) == null, "删除待办失败或影响了日期查询");
     Check(changed == 8, "待办数据变化通知次数错误");
+    Check(db.GetTodo(second.Id)?.Priority == 3, "新待办未默认使用优先级 3");
+    var later = new TodoEntry { TodoDate = "2026-11-02", Content = "未来高优先级待办", Priority = 5 };
+    db.InsertTodo(later);
+    db.SetTodoPriority(second.Id, 4);
+    Check(db.GetTodos(first.TodoDate).Select(todo => todo.Id).SequenceEqual(new[] { second.Id, first.Id }), "单日未完成待办未按优先级排序");
+    Check(db.GetAllTodos().Select(todo => todo.Id).SequenceEqual(new[] { second.Id, first.Id, later.Id })
+        && db.GetAllTodos(priorityFirst: true).Select(todo => todo.Id).SequenceEqual(new[] { later.Id, second.Id, first.Id }),
+        "日期排序和跨日期优先级排序有误");
+    db.UpdateTodo(second.Id, "修改后的第二项", "故障调查");
+    Check(db.GetTodo(second.Id)?.Priority == 4, "编辑内容和标签时重置了优先级");
+    rejected = false;
+    try { db.SetTodoPriority(first.Id, 6); }
+    catch (ArgumentOutOfRangeException) { rejected = true; }
+    Check(rejected && db.GetTodo(first.Id)?.Priority == 3, "数据库接受了超范围优先级");
+    db.DeleteTodo(later.Id);
     db.SetTodoCompleted(second.Id, true);
     db.SetTodoCompleted(first.Id, true);
     Check(db.GetAllTodos().Select(todo => todo.Id).SequenceEqual(new[] { first.Id, second.Id }),
@@ -415,7 +430,7 @@ static void CheckTodos(string dir)
     var copyDir = Path.Combine(dir, "migrated");
     Migration.MigrateTo(dir, copyDir);
     using (var migrated = new Database(copyDir))
-        Check(migrated.GetTodos("2026-10-31").Count == 2 && migrated.GetTodo(second.Id) is { Content: "修改后的第二项", Tag: "故障调查" }
+        Check(migrated.GetTodos("2026-10-31").Count == 2 && migrated.GetTodo(second.Id) is { Content: "修改后的第二项", Tag: "故障调查", Priority: 4 }
             && migrated.GetTodo(first.Id)?.Tag == "功能开发",
             "数据目录迁移后待办丢失");
     var exported = Path.Combine(dir, "todo-export.db");
@@ -446,7 +461,7 @@ static void CheckLegacyTodos(string dir)
     }
     using (var db = new Database(dir))
     {
-        Check(db.GetTodo(1) is { Tag: null, Content: "旧待办", IsCompleted: true, CompletedAt: "2026-10-31 10:00:00" },
+        Check(db.GetTodo(1) is { Tag: null, Content: "旧待办", Priority: 3, IsCompleted: true, CompletedAt: "2026-10-31 10:00:00" },
             "旧版待办升级后内容或状态丢失");
         db.UpdateTodo(1, "旧待办增加标签", "功能开发");
     }
@@ -489,13 +504,17 @@ static void CheckTodoUiOnSta(string dir)
     var showCompleted = Descendants(form).OfType<CheckBox>().Single();
     var picker = Descendants(form).OfType<DateTimePicker>().Single();
     var tag = Descendants(form).OfType<ComboBox>().Single(combo => combo.AccessibleName == "待办标签");
+    var priority = Descendants(form).OfType<TodoPrioritySelector>().Single();
     ListViewItem ItemFor(long id) => list.Items.Cast<ListViewItem>().Single(item => ((TodoEntry)item.Tag!).Id == id);
 
     input.Text = "界面第一项";
     tag.Text = "功能开发";
+    input.Focus();
+    Invoke(input, "ProcessCmdKey", Message.Create(input.Handle, 0x0104, (IntPtr)Keys.D4, IntPtr.Zero), Keys.Alt | Keys.D4);
+    Check(priority.Priority == 4 && input.Focused, "Alt+数字未选中录入优先级或改变了输入焦点");
     Check(tag.Items.Cast<string>().Contains("功能开发"), "新建待办没有复用设置中的快捷标签");
-    add.PerformClick();
-    Check(tag.Text.Length == 0, "添加待办后没有清空标签");
+    Invoke(input, "OnKeyDown", new KeyEventArgs(Keys.Enter));
+    Check(tag.Text.Length == 0 && priority.Priority == 3, "添加待办后没有恢复默认标签和优先级");
     input.Text = "界面第二项";
     add.PerformClick();
     Application.DoEvents();
@@ -503,7 +522,18 @@ static void CheckTodoUiOnSta(string dir)
     var firstId = db.GetTodos("2026-10-31")[0].Id;
     var secondId = db.GetTodos("2026-10-31")[1].Id;
     Check(db.GetTodo(firstId)?.Tag == "功能开发" && ItemFor(firstId).SubItems[1].Text == "功能开发"
-        && db.GetTodo(secondId)?.Tag == null, "新建待办的标签未保存显示或污染了下一项");
+        && db.GetTodo(secondId)?.Tag == null && db.GetTodo(firstId)?.Priority == 4
+        && db.GetTodo(secondId)?.Priority == 3, "新建待办的标签或优先级未保存或污染了下一项");
+    void ClickPriority(long id, int level)
+    {
+        var cell = ItemFor(id).SubItems[4].Bounds;
+        Invoke(list, "OnMouseClick", new MouseEventArgs(MouseButtons.Left, 1,
+            cell.Left + UiLayout.Scale(list, 17 + (level - 1) * 28), cell.Top + cell.Height / 2, 0));
+        Application.DoEvents();
+    }
+    ClickPriority(secondId, 5);
+    Check(db.GetTodo(secondId) is { Priority: 5, IsCompleted: false } && list.Items[0] == ItemFor(secondId), "点击行内优先级未保存或重排");
+    ClickPriority(secondId, 3);
     ItemFor(firstId).Checked = true;
     ItemFor(firstId).Checked = false;
     Application.DoEvents();
@@ -543,6 +573,7 @@ static void CheckTodoUiOnSta(string dir)
             var editorTag = Descendants(editor).OfType<ComboBox>().Single();
             editorTagLoaded = editorTag.Text == "功能开发";
             editorTag.Text = "故障调查";
+            Descendants(editor).OfType<TodoPrioritySelector>().Single().Priority = 5;
             var content = Descendants(editor).OfType<TextBox>().Single(text => text.Multiline);
             content.Text = "界面编辑后的第一项";
             Descendants(editor).OfType<Button>().Single(button => button.Text == "保存").PerformClick();
@@ -566,7 +597,7 @@ static void CheckTodoUiOnSta(string dir)
     Application.DoEvents();
     Check(db.GetTodo(firstId)?.Content == "界面编辑后的第一项" && ItemFor(firstId).Text == "界面编辑后的第一项",
         "编辑窗口或主列表未同步更新");
-    Check(db.GetTodo(firstId) is { IsCompleted: false, CompletedAt: null, TodoDate: "2026-10-31" },
+    Check(db.GetTodo(firstId) is { Priority: 5, IsCompleted: false, CompletedAt: null, TodoDate: "2026-10-31" },
         "双击正文编辑待办意外改变了完成状态或所属日期");
     Check(db.GetTodo(firstId)?.Tag == "故障调查" && ItemFor(firstId).SubItems[1].Text == "故障调查",
         "编辑后的待办标签未保存或同步到列表");
@@ -642,7 +673,8 @@ static void CheckTodoUiOnSta(string dir)
     Application.DoEvents();
     var pickerList = Descendants(todoPicker).OfType<ListView>().Single();
     Check(pickerList.Items.Count == 3 && pickerList.Items.Cast<ListViewItem>().All(item => !((TodoEntry)item.Tag!).IsCompleted)
-        && pickerList.Columns[3].Width > 0, "待办选择器未默认列出全部日期的未完成事项");
+        && pickerList.Columns[3].Width > 0 && pickerList.Items.Cast<ListViewItem>().Any(item => item.SubItems[4].Text == "3"),
+        "待办选择器未默认列出全部日期的未完成事项和优先级");
     Check(!Descendants(todoPicker).OfType<Button>().Any(button => button.Text is "添加" or "编辑" or "删除"),
         "待办选择器出现了管理操作");
     var pickerSearch = Descendants(todoPicker).OfType<TextBox>().Single(text => text.AccessibleName == "搜索待办内容、标签或日期");
@@ -1046,6 +1078,54 @@ static void CheckLogUiOnSta(string dir)
     }
     finally { if (manager.IsOpen) Invoke(manager, "OnAction", "skip"); }
     CheckReminderTodo(db);
+    CheckReminderActionRetry(Path.Combine(dir, "action-retry"));
+}
+
+static void CheckReminderActionRetry(string dir)
+{
+    using var db = new Database(dir);
+    using var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = Path.Combine(dir, "data.db") }.ToString());
+    connection.Open();
+    using var command = connection.CreateCommand();
+    var date = DateTime.Today.ToString("yyyy-MM-dd");
+    var notices = 0;
+    db.WorkLogsChanged += () => notices++;
+    using var manager = new OverlayManager(new AppConfig(), db);
+    foreach (var action in new[] { "skip", "postpone" })
+    {
+        using var hidden = new Form();
+        typeof(OverlayManager).GetField("_auxiliaryForm", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(manager, hidden);
+        manager.Show(DateTime.Now);
+        var form = Field<List<OverlayForm>>(manager, "_forms").Single(form => form.IsPrimary);
+        form.PreparePresentation();
+        var draft = "待重试的工作流水 " + action;
+        Descendants(form).OfType<TextBox>().Single().Text = draft;
+        var before = notices;
+        var button = Descendants(form).OfType<Button>().Single(button => action == "skip" ? button.Text == "跳过" : button.Text.StartsWith("推迟"));
+        if (action == "skip")
+        {
+            using var writer = connection.BeginTransaction();
+            var wait = System.Diagnostics.Stopwatch.StartNew();
+            button.PerformClick();
+            Check(wait.Elapsed < TimeSpan.FromSeconds(10) && manager.IsOpen
+                && Descendants(form).OfType<Label>().Any(label => label.Text.Contains("数据库正被占用")),
+                "数据库被其他写入占用时没有及时提示重试");
+        }
+        command.CommandText = "CREATE TRIGGER fail_reminder BEFORE INSERT ON reminder_event BEGIN SELECT RAISE(ABORT, '模拟写入失败'); END;";
+        command.ExecuteNonQuery();
+        button.PerformClick();
+        Check(manager.IsOpen && Field<string>(manager, "_inputText") == draft && notices == before
+            && db.GetLogs(date).Count == before && db.GetReminderEvents(date, date).Count == before,
+            "提醒写入失败后草稿丢失、窗口关闭或只提交了部分数据");
+        Check(Descendants(form).OfType<Label>().Any(label => label.Text.Contains("请再试一次")), "提醒保存失败没有提示可重试");
+        command.CommandText = "DROP TRIGGER fail_reminder;";
+        command.ExecuteNonQuery();
+        button.PerformClick();
+        manager.OnAction(action);
+        Check(!manager.IsOpen && manager.LastCloseSavedLog && notices == before + 1 && db.GetLogs(date).Count == before + 1
+            && db.GetReminderEvents(date, date).Count == before + 1 && db.GetReminderEvents(date, date).Last().Action == action,
+            "重试后重复写入草稿或提醒操作未完整提交");
+    }
 }
 
 static void CheckReminderTodo(Database db)

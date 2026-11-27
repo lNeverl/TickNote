@@ -5,15 +5,18 @@ namespace SedentaryReminder.Todo;
 /// <summary>待办管理和提醒选择共用的日期范围、搜索、完成状态筛选及列表。</summary>
 public sealed class TodoBrowser : UserControl
 {
+    private const int PriorityColumn = 4;
     private readonly Database _db;
     private readonly bool _allowCompletion;
     private readonly TextBox _search;
     private readonly CheckBox _showCompleted;
+    private readonly ComboBox _sort;
     private readonly TodoListView _list;
     private readonly Label _empty;
     private readonly Label _count;
     private readonly Font _completedFont;
     private DateTime? _dateScope;
+    private int _completedColumnWidth = 90;
     private bool _loading;
 
     public DateTime? DateScope => _dateScope;
@@ -40,10 +43,11 @@ public sealed class TodoBrowser : UserControl
         var filters = new TableLayoutPanel
         {
             Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            ColumnCount = 3, Margin = new Padding(0, 0, 0, 8),
+            ColumnCount = 4, Margin = new Padding(0, 0, 0, 8),
         };
         filters.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         filters.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        filters.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         filters.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         filters.Controls.Add(new Label
         {
@@ -65,11 +69,21 @@ public sealed class TodoBrowser : UserControl
             Anchor = AnchorStyles.Left, Margin = Padding.Empty,
         };
         _showCompleted.CheckedChanged += (_, _) => Reload();
-        filters.Controls.Add(_showCompleted, 2, 0);
+        _sort = new ComboBox
+        {
+            DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "待办排序",
+            Width = 94, Visible = allowCompletion && _dateScope == null,
+            Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, 8, 0),
+        };
+        _sort.Items.AddRange(new object[] { "按日期", "按优先级" });
+        _sort.SelectedIndex = 0;
+        _sort.SelectedIndexChanged += (_, _) => Reload();
+        filters.Controls.Add(_sort, 2, 0);
+        filters.Controls.Add(_showCompleted, 3, 0);
         root.Controls.Add(filters, 0, 0);
 
         var listHost = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
-        _list = new TodoListView
+        _list = new TodoListView(allowCompletion)
         {
             Dock = DockStyle.Fill, View = View.Details, CheckBoxes = true,
             FullRowSelect = true, MultiSelect = false, HideSelection = false,
@@ -77,14 +91,18 @@ public sealed class TodoBrowser : UserControl
         };
         _list.Columns.Add("待办内容", 420);
         _list.Columns.Add("标签", 100);
-        _list.Columns.Add("完成时间", 110);
+        _list.Columns.Add("完成时间", _completedColumnWidth);
         _list.Columns.Add("所属日期", _dateScope == null ? 105 : 0);
+        _list.Columns.Add("优先级", allowCompletion ? 150 : 60);
         _list.SelectedIndexChanged += (_, _) => SelectionChanged?.Invoke();
         _list.MouseDoubleClick += (_, e) =>
         {
-            if ((_list.HitTest(e.Location).Location & ListViewHitTestLocations.StateImage) == 0)
+            var hit = _list.HitTest(e.Location);
+            if ((hit.Location & ListViewHitTestLocations.StateImage) == 0
+                && (!allowCompletion || hit.Item == null || hit.SubItem != hit.Item.SubItems[PriorityColumn]))
                 EntryActivated?.Invoke();
         };
+        if (allowCompletion) _list.PriorityRequested += SaveRowPriority;
         _list.ItemCheck += OnItemCheck;
         _list.SizeChanged += (_, _) => ResizeContentColumn();
         _empty = new Label
@@ -112,6 +130,7 @@ public sealed class TodoBrowser : UserControl
         var normalized = date?.Date;
         if (_dateScope == normalized) return;
         _dateScope = normalized;
+        _sort.Visible = _allowCompletion && _dateScope == null;
         Reload();
     }
 
@@ -120,7 +139,7 @@ public sealed class TodoBrowser : UserControl
         var selectedId = SelectedEntry?.Id;
         var todos = _dateScope is DateTime date
             ? _db.GetTodos(date.ToString("yyyy-MM-dd"))
-            : _db.GetAllTodos();
+            : _db.GetAllTodos(_sort.SelectedIndex == 1);
         var query = _search.Text.Trim();
         var visible = todos.Where(todo => (_showCompleted.Checked || !todo.IsCompleted)
             && (query.Length == 0
@@ -146,8 +165,9 @@ public sealed class TodoBrowser : UserControl
                     item.SubItems.Add(todo.Tag ?? "");
                     item.SubItems.Add(todo.CompletedAt is { Length: >= 16 } at ? at[11..16] : "");
                     item.SubItems.Add(todo.TodoDate);
+                    item.SubItems.Add(todo.Priority.ToString());
                     _list.Items.Add(item);
-                    if (todo.Id == selectedId) item.Selected = true;
+                    if (todo.Id == selectedId) { item.Selected = true; item.Focused = true; }
                 }
             }
             finally { _list.EndUpdate(); }
@@ -196,19 +216,39 @@ public sealed class TodoBrowser : UserControl
         BeginInvoke(Save);
     }
 
+    private void SaveRowPriority(long id, int priority)
+    {
+        // 更新列表放在原生鼠标/键盘消息之后，避免在 ListView 回调中清空行。
+        BeginInvoke(() =>
+        {
+            if (IsDisposed) return;
+            try
+            {
+                _db.SetTodoPriority(id, priority);
+                if (SelectedEntry?.Id == id) _list.SelectedItems[0].EnsureVisible();
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or Microsoft.Data.Sqlite.SqliteException)
+            {
+                MessageBox.Show(FindForm(), "更新待办优先级失败：" + ex.Message, "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        });
+    }
+
     private void ResizeContentColumn()
     {
-        if (_list.Columns.Count < 4) return;
+        if (_list.Columns.Count <= PriorityColumn) return;
         // 一次提交全部列宽，促使原生列表重新计算滚动范围，避免列已缩短却残留横向滚动条。
         _list.BeginUpdate();
         try
         {
             var factor = DeviceDpi / 96.0;
             var compact = _list.ClientSize.Width < 560 * factor;
-            _list.Columns[1].Width = (int)Math.Round((compact ? 80 : 100) * factor);
-            _list.Columns[3].Width = _dateScope == null ? (int)Math.Round(105 * factor) : 0;
-            var minimum = (int)Math.Round((compact ? 120 : 160) * factor);
-            var otherWidths = _list.Columns[1].Width + _list.Columns[2].Width + _list.Columns[3].Width;
+            _list.Columns[1].Width = (int)Math.Round((compact ? 64 : 100) * factor);
+            _list.Columns[2].Width = _showCompleted.Checked ? _completedColumnWidth : 0;
+            _list.Columns[3].Width = _dateScope == null ? (int)Math.Round((compact ? 97 : 105) * factor) : 0;
+            _list.Columns[PriorityColumn].Width = (int)Math.Round((_allowCompletion ? 150 : 60) * factor);
+            var minimum = (int)Math.Round(35 * factor);
+            var otherWidths = _list.Columns.Cast<ColumnHeader>().Skip(1).Sum(column => column.Width);
             var width = _list.ClientSize.Width - otherWidths - SystemInformation.VerticalScrollBarWidth - 4;
             _list.Columns[0].Width = Math.Max(minimum, width);
         }
@@ -219,6 +259,7 @@ public sealed class TodoBrowser : UserControl
     {
         base.ScaleControl(factor, specified);
         if (_list == null) return;
+        _completedColumnWidth = (int)Math.Round(_completedColumnWidth * factor.Width);
         foreach (ColumnHeader column in _list.Columns)
             column.Width = (int)Math.Round(column.Width * factor.Width);
         ResizeContentColumn();
@@ -236,8 +277,78 @@ public sealed class TodoBrowser : UserControl
 
     private sealed class TodoListView : ThemedListView
     {
+        private readonly bool _editablePriority;
         private bool _suppressDoubleClickCheck;
         internal bool IsInitializingHandle { get; private set; }
+        internal event Action<long, int>? PriorityRequested;
+
+        internal TodoListView(bool editablePriority)
+        {
+            _editablePriority = editablePriority;
+            if (editablePriority) AccessibleDescription = "选中待办后，Alt 加数字 1 到 5 可快速设置优先级。";
+        }
+
+        protected override void OnDrawItem(DrawListViewItemEventArgs e)
+        {
+            base.OnDrawItem(e);
+            // 原生整行绘制会跳过 DrawSubItem，管理列表逐列绘制才能保留行内按钮。
+            if (_editablePriority) e.DrawDefault = false;
+        }
+
+        protected override void OnDrawSubItem(DrawListViewSubItemEventArgs e)
+        {
+            base.OnDrawSubItem(e);
+            if (!_editablePriority || e.ColumnIndex != PriorityColumn || e.Item is not { Tag: TodoEntry todo } item) return;
+            e.DrawDefault = false;
+            var selected = item.Selected;
+            using var row = new SolidBrush(selected ? Focused ? SystemColors.Highlight : SystemColors.Control : BackColor);
+            e.Graphics.FillRectangle(row, e.Bounds);
+            for (var level = TodoEntry.MinPriority; level <= TodoEntry.MaxPriority; level++)
+            {
+                var bounds = PriorityBounds(e.Bounds, level);
+                var active = level == todo.Priority;
+                var highest = level == TodoEntry.MaxPriority;
+                var fore = active ? highest ? TodoPrioritySelector.HighestText : UiLayout.Accent : UiLayout.Muted;
+                var back = active ? highest ? TodoPrioritySelector.HighestBack : UiLayout.Selected : UiLayout.Surface;
+                using var button = new SolidBrush(back);
+                e.Graphics.FillRectangle(button, bounds);
+                ControlPaint.DrawBorder(e.Graphics, bounds, active ? fore : UiLayout.Border, ButtonBorderStyle.Solid);
+                TextRenderer.DrawText(e.Graphics, level.ToString(), Font, bounds, fore,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            }
+        }
+
+        private Rectangle PriorityBounds(Rectangle cell, int level)
+        {
+            var width = UiLayout.Scale(this, 25);
+            var height = UiLayout.Scale(this, 24);
+            var left = cell.Left + UiLayout.Scale(this, 5 + (level - 1) * 28);
+            return new Rectangle(left, cell.Top + (cell.Height - height) / 2, width, height);
+        }
+
+        protected override void OnMouseClick(MouseEventArgs e)
+        {
+            base.OnMouseClick(e);
+            if (!_editablePriority || e.Button != MouseButtons.Left) return;
+            var hit = HitTest(e.Location);
+            if (hit.Item?.Tag is not TodoEntry todo || hit.SubItem != hit.Item.SubItems[PriorityColumn]) return;
+            var cell = hit.SubItem.Bounds;
+            for (var level = TodoEntry.MinPriority; level <= TodoEntry.MaxPriority; level++)
+            {
+                if (!PriorityBounds(cell, level).Contains(e.Location)) continue;
+                PriorityRequested?.Invoke(todo.Id, level);
+                break;
+            }
+        }
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            if (!_editablePriority || !TodoPrioritySelector.TryGetShortcut(keyData, out var level)
+                || SelectedItems.Count == 0 || SelectedItems[0].Tag is not TodoEntry todo)
+                return base.ProcessCmdKey(ref msg, keyData);
+            PriorityRequested?.Invoke(todo.Id, level);
+            return true;
+        }
 
         protected override void CreateHandle()
         {

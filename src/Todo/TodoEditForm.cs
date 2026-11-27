@@ -2,13 +2,14 @@ using SedentaryReminder.Data;
 
 namespace SedentaryReminder.Todo;
 
-/// <summary>编辑单条待办内容与标签，所属日期和完成状态保持不变。</summary>
+/// <summary>编辑待办的内容、标签和优先级。</summary>
 public sealed class TodoEditForm : DpiForm
 {
     private readonly Database _db;
     private readonly TodoEntry _editing;
     private readonly TextBox _txtContent;
     private readonly TodoTagSelector _tag;
+    private readonly TodoPrioritySelector _priority;
 
     public TodoEditForm(Database db, AppConfig config, TodoEntry editing)
     {
@@ -23,8 +24,9 @@ public sealed class TodoEditForm : DpiForm
         Font = new Font("Microsoft YaHei UI", 9F);
         BackColor = UiLayout.PageBack;
 
-        var root = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4, Padding = new Padding(14) };
+        var root = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 5, Padding = new Padding(14) };
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
@@ -43,6 +45,11 @@ public sealed class TodoEditForm : DpiForm
         _tag = new TodoTagSelector(config, editing.Tag) { Margin = Padding.Empty };
         tagRow.Controls.Add(_tag, 1, 0);
         root.Controls.Add(tagRow, 0, 1);
+        _priority = new TodoPrioritySelector(editing.Priority);
+        var priorityRow = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0, 0, 0, 10) };
+        priorityRow.Controls.Add(new Label { Text = "优先级", AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, 8, 0) });
+        priorityRow.Controls.Add(_priority);
+        root.Controls.Add(priorityRow, 0, 2);
         _txtContent = new TextBox
         {
             Dock = DockStyle.Fill,
@@ -51,16 +58,23 @@ public sealed class TodoEditForm : DpiForm
             ScrollBars = ScrollBars.Vertical,
             Text = UiLayout.MultilineText(editing.Content),
         };
-        root.Controls.Add(_txtContent, 0, 2);
+        root.Controls.Add(_txtContent, 0, 3);
 
         var save = UiLayout.Button("保存", primary: true);
         save.Click += OnSave;
         var cancel = UiLayout.Button("取消");
         cancel.DialogResult = DialogResult.Cancel;
-        root.Controls.Add(UiLayout.ButtonRow(true, cancel, save), 0, 3);
+        root.Controls.Add(UiLayout.ButtonRow(true, cancel, save), 0, 4);
         Controls.Add(root);
         AcceptButton = save;
         CancelButton = cancel;
+    }
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        if (!TodoPrioritySelector.TryGetShortcut(keyData, out var priority)) return base.ProcessCmdKey(ref msg, keyData);
+        _priority.Priority = priority;
+        return true;
     }
 
     private void OnSave(object? sender, EventArgs e)
@@ -73,7 +87,7 @@ public sealed class TodoEditForm : DpiForm
         }
         try
         {
-            _db.UpdateTodo(_editing.Id, content, _tag.Text);
+            _db.UpdateTodo(_editing.Id, content, _tag.Text, _priority.Priority);
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or Microsoft.Data.Sqlite.SqliteException)
         {

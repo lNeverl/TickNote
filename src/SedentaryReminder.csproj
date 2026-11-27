@@ -10,8 +10,8 @@
     <AssemblyName>TickNote</AssemblyName>
     <RootNamespace>SedentaryReminder</RootNamespace>
     <ApplicationIcon>Assets\TickNote.ico</ApplicationIcon>
-    <Version>1.0.4</Version>
-    <AssemblyInformationalVersion>1.0.4</AssemblyInformationalVersion>
+    <Version>1.0.5</Version>
+    <AssemblyInformationalVersion>1.0.5</AssemblyInformationalVersion>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <InvariantGlobalization>true</InvariantGlobalization>
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>

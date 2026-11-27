@@ -1,6 +1,7 @@
 using SedentaryReminder.Data;
 using SedentaryReminder.Log;
 using System.Diagnostics;
+using Microsoft.Data.Sqlite;
 
 namespace SedentaryReminder.Overlay;
 
@@ -24,6 +25,9 @@ public sealed class OverlayManager : IDisposable
     private System.Windows.Forms.Timer? _saveFlashTimer;
 
     private DateTime _cycleStart;
+    private long _reminderId;
+    private bool _processingAction;
+    private string? _actionSaveError;
     private string _inputText = "";
     private string? _selectedTag;
     private long? _continueFromId;
@@ -61,6 +65,8 @@ public sealed class OverlayManager : IDisposable
     {
         if (IsOpen) return;
         IsOpen = true;
+        _reminderId++;
+        _actionSaveError = null;
         LastCloseSavedLog = false;
         _cycleStart = cycleStart;
         _inputText = "";
@@ -74,11 +80,13 @@ public sealed class OverlayManager : IDisposable
         _countdownRemainingSec = _countdownTotalSec;
         _prevForeground = NativeMethods.GetForegroundWindow(); // N5：关窗后恢复焦点
         _db.WorkLogsChanged += OnWorkLogsChanged;
+        DiagnosticLog.Write($"reminder.open_begin id={_reminderId}");
 
         try
         {
             CreateForms();
             StartCountdown();
+            DiagnosticLog.Write($"reminder.opened id={_reminderId} screens={_forms.Count}");
         }
         catch
         {
@@ -106,6 +114,7 @@ public sealed class OverlayManager : IDisposable
                 form.SetInputText(_inputText);
                 form.SetSelectedTag(_selectedTag);
                 form.SetLogsVisible(_logsVisible);
+                if (_actionSaveError != null) form.ShowActionSaveError(_actionSaveError);
                 form.UpdateCountdown(_countdownRemainingSec, _countdownTotalSec);
                 if (_countdownRemainingSec == 0) form.OnCountdownFinished();
                 if (!IsTemporarilyReleased)
@@ -395,20 +404,28 @@ public sealed class OverlayManager : IDisposable
     /// <summary>把当前输入存为一条流水（M3-1 即写即存）；空输入返回 false（M3-5 空记录允许）。</summary>
     private bool TrySaveInput()
     {
-        var text = _inputText.Trim();
-        if (text.Length == 0) return false;
+        var entry = CreateDraftEntry();
+        if (entry == null) return false;
+        _db.InsertWorkLog(entry);
+        return true;
+    }
 
-        _db.InsertWorkLog(new WorkLogEntry
+    private WorkLogEntry? CreateDraftEntry()
+    {
+        var text = _inputText.Trim();
+        if (text.Length == 0) return null;
+
+        var now = DateTime.Now;
+        return new WorkLogEntry
         {
-            LogDate = DateTime.Today.ToString("yyyy-MM-dd"),
+            LogDate = now.ToString("yyyy-MM-dd"),
             StartTime = _cycleStart.ToString("HH:mm"),
-            EndTime = DateTime.Now.ToString("HH:mm"),
+            EndTime = now.ToString("HH:mm"),
             Tag = _selectedTag,
             Content = text,
             Source = _continueFromId != null ? "continue" : _selectedTodoId != null ? "todo" : "popup", // 续记优先，其次待办选择
             ContinueFrom = _continueFromId,
-        });
-        return true;
+        };
     }
 
     private void StartSaveCooldown()
@@ -470,11 +487,49 @@ public sealed class OverlayManager : IDisposable
 
     internal void OnAction(string action)
     {
-        if (!IsOpen) return;
-        LastCloseSavedLog = TrySaveInput(); // 兜底：关闭时未保存的文字自动入库，不丢字
-        _db.InsertReminderEvent(action, _config.BreakMinutes); // M3-7 提醒事件入库
-        Cleanup();
-        Closed?.Invoke(action);
+        if (!IsOpen || _processingAction) return;
+        _processingAction = true;
+        var context = $"id={_reminderId} action={action}";
+        try
+        {
+            var draft = CreateDraftEntry();
+            DiagnosticLog.Write($"reminder.action_begin {context} hasDraft={draft != null}");
+            try
+            {
+                _db.SaveReminderAction(action, _config.BreakMinutes, draft);
+            }
+            catch (SqliteException ex)
+            {
+                DiagnosticLog.Write($"reminder.action_save_failed {context}", ex);
+                _actionSaveError = ex.SqliteErrorCode switch
+                {
+                    5 or 6 => "数据库正被占用，草稿仍在，请稍后重试。",
+                    13 => "存储空间不足，草稿仍在，请释放空间后重试。",
+                    3 or 8 or 23 => "数据目录无法写入，草稿仍在，请检查文件权限后重试。",
+                    10 or 14 => "无法访问数据文件，草稿仍在，请检查存储设备后重试。",
+                    11 or 26 => "数据库无法读取，草稿仍在，请检查数据文件并保留诊断日志。",
+                    _ => "保存提醒操作失败，草稿仍在，请再试一次。",
+                };
+                foreach (var form in _forms) form.ShowActionSaveError(_actionSaveError);
+                return;
+            }
+
+            LastCloseSavedLog = draft != null;
+            DiagnosticLog.Write($"reminder.action_saved {context}");
+            Cleanup();
+            Closed?.Invoke(action);
+            if (draft != null) _db.NotifyWorkLogsChanged();
+            DiagnosticLog.Write($"reminder.action_closed {context}");
+        }
+        catch (Exception ex)
+        {
+            DiagnosticLog.Write($"reminder.action_failed {context}", ex);
+            throw;
+        }
+        finally
+        {
+            _processingAction = false;
+        }
     }
 
     /// <summary>显示器热插拔（N4）：弹窗打开时按当前屏幕集合重建，状态保留。</summary>
